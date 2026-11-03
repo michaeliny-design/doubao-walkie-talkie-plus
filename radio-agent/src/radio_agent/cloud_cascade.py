@@ -1,0 +1,457 @@
+"""Plan A+ cascade backend: Volcengine bigmodel ASR -> DeepSeek -> Doubao TTS 2.0.
+
+Drop-in alternative to cloud.RealtimeClient with the same contract engine.py
+expects, selected via RADIO_CLOUD_BACKEND=cascade (see backend.py). Protocol
+facts follow the official documentation:
+  - ASR  "大模型流式语音识别" v3 sauc      docs/6561/1354869
+        4-byte binary frames without event numbers; the end of input is the
+        last audio packet flagged as a "negative packet" (flags 0b0010).
+  - TTS  "大模型语音合成 V3 双向流式"       docs/6561/1329505
+        Same 4-byte header family as protocol.py; upstream events
+        1/100/200/102, downstream 50/150/350/351/352/152/153.
+  - LLM  DeepSeek OpenAI-compatible /chat/completions (text only).
+"""
+import asyncio
+import contextlib
+import gzip
+import json
+import os
+import struct
+import time
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import dotenv_values
+from websockets.asyncio.client import connect
+
+from .protocol import Event, encode, decode as protocol_decode
+
+_READY = object()
+
+# sauc frame kinds and flags per docs/6561/1354869.
+SAUC_FULL_CLIENT = 0b0001
+SAUC_AUDIO_ONLY = 0b0010
+SAUC_SERVER_RESPONSE = 0b1001
+SAUC_SERVER_ERROR = 0b1111
+SAUC_FLAGS_NONE = 0b0000
+SAUC_FLAGS_SEQUENCE = 0b0001
+SAUC_FLAGS_LAST = 0b0010
+
+SYSTEM_ROLE = ('你是通过对讲机交流的中文语音助手。先直接回答问题，通常只说一到三句，'
+               '尽量在十五秒内说完。不要使用Markdown、表格或长列表。听不清时简短请对方重说。'
+               '使用清楚自然的普通话，语气友好，表达简洁。')
+
+
+class CascadeError(RuntimeError):
+    pass
+
+
+def sauc_json_request(payload):
+    data = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode())
+    header = bytes((0x11, SAUC_FULL_CLIENT << 4 | SAUC_FLAGS_NONE, 0x11, 0))
+    return header + struct.pack('>I', len(data)) + data
+
+
+def sauc_audio_request(pcm, final=False):
+    data = gzip.compress(pcm) if pcm else b''
+    method = 0x01 if pcm else 0x00
+    header = bytes((0x11, SAUC_AUDIO_ONLY << 4 | (SAUC_FLAGS_LAST if final else SAUC_FLAGS_NONE), method, 0))
+    return header + struct.pack('>I', len(data)) + data
+
+
+def sauc_decode(frame):
+    """Returns (kind, sequence, final, payload) and raises on server error frames."""
+    if not isinstance(frame, bytes) or len(frame) < 4:
+        raise ValueError('Expected a binary protocol frame')
+    version, header_size = frame[0] >> 4, (frame[0] & 15) * 4
+    kind, flags = frame[1] >> 4, frame[1] & 15
+    serialization, compression = frame[2] >> 4, frame[2] & 15
+    if version != 1 or header_size != 4 or header_size > len(frame):
+        raise ValueError('Invalid sauc frame header')
+    pos = header_size
+
+    def take(count):
+        nonlocal pos
+        if pos + count > len(frame):
+            raise ValueError('Truncated sauc frame')
+        chunk = frame[pos:pos + count]
+        pos += count
+        return chunk
+
+    if kind == SAUC_SERVER_ERROR:
+        code = struct.unpack('>I', take(4))[0]
+        size = struct.unpack('>I', take(4))[0]
+        raise CascadeError(f'ASR error {code}: {take(size).decode(errors="replace")}')
+    sequence = None
+    if flags & 1:
+        sequence = struct.unpack('>i', take(4))[0]
+    size = struct.unpack('>I', take(4))[0]
+    data = take(size)
+    if compression:
+        data = gzip.decompress(data)
+    if pos != len(frame):
+        raise ValueError('Unexpected trailing sauc bytes')
+    payload = json.loads(data) if serialization == 1 else data
+    return kind, sequence, bool(flags & SAUC_FLAGS_LAST), payload
+
+
+def tts_decode(frame):
+    try:
+        return protocol_decode(frame)
+    except (ValueError, UnicodeDecodeError):
+        # Docs describe audio responses with the JSON serialization nibble set;
+        # reparse audio-only frames raw before giving up.
+        if len(frame) >= 8:
+            event = struct.unpack('>I', frame[4:8])[0]
+            if event == 352 and (frame[1] >> 4) == 0b1011:
+                pos = 8
+                sid_size = struct.unpack('>I', frame[pos:pos + 4])[0]
+                pos += 4 + sid_size
+                size = struct.unpack('>I', frame[pos:pos + 4])[0]
+                pos += 4
+                return Event(352, frame[pos:pos + size], '', None)
+        raise
+
+
+def split_sentences(text, limit=80):
+    pieces, buffer = [], ''
+    for char in text:
+        buffer += char
+        if char in '。！？；!?;\n' or len(buffer) >= limit:
+            pieces.append(buffer)
+            buffer = ''
+    if buffer:
+        pieces.append(buffer)
+    return pieces
+
+
+@dataclass
+class CascadeSettings:
+    backend: str = 'e2e'
+    deepseek_api_key: str = field(default='', repr=False)
+    deepseek_base_url: str = 'https://api.deepseek.com'
+    deepseek_model: str = 'deepseek-chat'
+    deepseek_max_tokens: int = 200
+    deepseek_temperature: float = 1.0
+    deepseek_timeout_seconds: float = 30
+    asr_endpoint: str = 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async'
+    asr_resource_id: str = 'volc.seedasr.sauc.duration'
+    asr_send_interval: float = 0.1
+    tts_endpoint: str = 'wss://openspeech.bytedance.com/api/v3/tts/bidirection'
+    tts_resource_id: str = 'seed-tts-2.0'
+    tts_speaker: str = 'zh_male_m191_uranus_bigtts'
+    tts_sample_rate: int = 24000
+    tts_speech_rate: int = 0
+    history_limit: int = 12
+    system_role: str = SYSTEM_ROLE
+
+    @classmethod
+    def load(cls, path=None):
+        env = dict(os.environ)
+        if path and Path(path).exists():
+            env = {**dotenv_values(path), **env}
+        text_keys = {'backend': 'RADIO_CLOUD_BACKEND',
+                     'deepseek_api_key': 'DEEPSEEK_API_KEY',
+                     'deepseek_base_url': 'DEEPSEEK_BASE_URL',
+                     'deepseek_model': 'DEEPSEEK_MODEL',
+                     'asr_endpoint': 'VOLC_ASR_ENDPOINT',
+                     'asr_resource_id': 'VOLC_ASR_RESOURCE_ID',
+                     'tts_endpoint': 'VOLC_TTS_ENDPOINT',
+                     'tts_resource_id': 'VOLC_TTS_RESOURCE_ID',
+                     'tts_speaker': 'VOLC_TTS_SPEAKER'}
+        int_keys = {'deepseek_max_tokens': 'DEEPSEEK_MAX_TOKENS',
+                    'deepseek_temperature': 'DEEPSEEK_TEMPERATURE',
+                    'deepseek_timeout_seconds': 'DEEPSEEK_TIMEOUT_SECONDS',
+                    'asr_send_interval': 'VOLC_ASR_SEND_INTERVAL',
+                    'tts_sample_rate': 'VOLC_TTS_SAMPLE_RATE',
+                    'tts_speech_rate': 'VOLC_TTS_SPEECH_RATE',
+                    'history_limit': 'RADIO_HISTORY_LIMIT'}
+        args = {}
+        for key, name in text_keys.items():
+            value = env.get(name)
+            if value:
+                args[key] = value
+        for key, name in int_keys.items():
+            value = env.get(name)
+            if value:
+                args[key] = float(value) if key in ('deepseek_temperature', 'deepseek_timeout_seconds', 'asr_send_interval') else int(value)
+        return cls(**args)
+
+
+class CascadeReply:
+    def __init__(self, turn):
+        self.turn = turn
+        self.audio = bytearray()
+        self.sentence_ends = []
+        self.user_final = False
+        self.asr_ended = self.chat_ended = self.tts_ended = False
+
+    @property
+    def complete(self):
+        return self.asr_ended and self.chat_ended and self.tts_ended
+
+
+class CascadeClient:
+    """Same lifecycle contract as cloud.RealtimeClient; three cloud legs instead of one."""
+
+    def __init__(self, settings, journal, env_file=None, cascade=None):
+        self.settings, self.journal = settings, journal
+        self.cascade = cascade or CascadeSettings.load(env_file)
+        self.ws = None
+        self.asr = None
+        self.reply = None
+        self.collector = None
+        self.pending = bytearray()
+        self.next_send = 0.0
+        self.history = []
+        self.interceptor = None
+
+    def _redact(self, text):
+        value = str(text)
+        for secret in (self.cascade.deepseek_api_key, self.settings.api_key,
+                       self.settings.app_id, self.settings.access_key):
+            if secret:
+                value = value.replace(secret, '[REDACTED]')
+        return value
+
+    def require_credentials(self):
+        self.settings.require_credentials()
+        if not self.cascade.deepseek_api_key:
+            raise ValueError('Missing credentials: fill DEEPSEEK_API_KEY in radio-agent/.env '
+                             '(required by RADIO_CLOUD_BACKEND=cascade)')
+
+    def _auth_headers(self, resource_id):
+        connect_id = str(uuid.uuid4())
+        headers = {'X-Api-Resource-Id': resource_id, 'X-Api-Connect-Id': connect_id,
+                   'X-Api-Request-Id': connect_id}
+        if self.settings.api_key:
+            headers['X-Api-Key'] = self.settings.api_key
+        else:
+            # ASR docs name the app id header X-Api-App-Key; TTS docs show both
+            # spellings, so send both to stay compatible with either console.
+            headers['X-Api-App-Key'] = self.settings.app_id
+            headers['X-Api-App-ID'] = self.settings.app_id
+            headers['X-Api-Access-Key'] = self.settings.access_key
+        return headers, connect_id
+
+    async def open(self):
+        self.require_credentials()
+        self.ws = _READY
+
+    async def begin(self, turn):
+        if self.collector is not None:
+            raise RuntimeError('Previous turn is still active')
+        if self.ws is None:
+            await self.open()
+        self.reply = CascadeReply(turn)
+        headers, connect_id = self._auth_headers(self.cascade.asr_resource_id)
+        self.asr = await connect(self.cascade.asr_endpoint, additional_headers=headers,
+                                  open_timeout=10, close_timeout=2, ping_interval=20,
+                                  max_size=8 * 1024 * 1024, max_queue=64, proxy=None)
+        self.journal.emit('asr_connected', connect_id=connect_id,
+                          log_id=self.asr.response.headers.get('X-Tt-Logid'))
+        request = {'user': {'uid': 'walkie-radio'},
+                   'audio': {'format': 'pcm', 'rate': 16000, 'bits': 16, 'channel': 1},
+                   'request': {'model_name': 'bigmodel', 'enable_itn': True,
+                               'enable_punc': True, 'enable_nonstream': True}}
+        await self.asr.send(sauc_json_request(request))
+        turn.data.update(session_id=connect_id, dialog_id='')
+        turn.save()
+        self.pending.clear()
+        self.next_send = 0.0
+        self.collector = asyncio.create_task(self._collect_asr())
+
+    async def _collect_asr(self):
+        while True:
+            frame = await self.asr.recv()
+            kind, sequence, final, payload = sauc_decode(frame)
+            if kind != SAUC_SERVER_RESPONSE:
+                continue
+            if isinstance(payload, dict):
+                self.journal.emit('asr_event', sequence=sequence, final=final,
+                                  payload=self._redact(payload))
+                results = payload.get('result') or []
+                if results:
+                    text = results[0].get('text', '')
+                    if text:
+                        self.reply.turn.data['user_text'] = text
+                        self.reply.turn.data['user_text_status'] = 'final' if final else 'partial'
+                        self.reply.turn.save()
+            if final:
+                self.reply.asr_ended = True
+                self.reply.user_final = True
+                return self.reply
+
+    async def _flush_audio(self, final=False):
+        if self.asr is None:
+            return
+        packet = bytes(self.pending)
+        self.pending.clear()
+        if packet or final:
+            await asyncio.wait_for(self.asr.send(sauc_audio_request(packet, final=final)), 5)
+
+    async def send_audio(self, packet):
+        if self.collector.done():
+            self.collector.result()  # propagate early ASR errors
+            raise CascadeError('ASR session ended before client finished input')
+        # Merge 20 ms uplink packets to the 100~200 ms cadence sauc recommends.
+        self.pending.extend(packet)
+        now = time.monotonic()
+        if now < self.next_send:
+            return
+        await self._flush_audio()
+        self.next_send = max(self.next_send + self.cascade.asr_send_interval, now)
+
+    async def finish_input(self):
+        await self._flush_audio(final=True)  # trailing audio plus the negative packet
+        turn = self.reply.turn
+        turn.event('input_committed')
+        result = await asyncio.wait_for(self.collector, self.settings.reply_timeout_seconds)
+        self.collector = None
+        if self.asr:
+            with contextlib.suppress(Exception):
+                await self.asr.close()
+            self.asr = None
+        question = turn.data['user_text']
+        if not question:
+            raise CascadeError('ASR produced no text')
+        if not result.user_final:
+            turn.event('transcript_incomplete', role='user')
+
+        intercepted = None
+        if self.interceptor is not None:
+            intercepted = await self.interceptor(question, turn)
+        if intercepted is None:
+            text = await self._deepseek_complete(question, turn)
+            if not text:
+                raise CascadeError('LLM returned empty text')
+        else:
+            text = intercepted
+        turn.data['assistant_text'] = text
+        turn.data['assistant_text_status'] = 'final'
+        turn.data['spoken_text'] = text
+        turn.save()
+        turn.event('text_complete')
+
+        await self._synthesize(text, turn)
+        if not result.audio:
+            raise CascadeError('Cloud returned no reply audio')
+        result.chat_ended = True
+        result.tts_ended = True
+        if intercepted is None:
+            self.history.append({'role': 'user', 'content': question})
+            self.history.append({'role': 'assistant', 'content': text})
+            excess = len(self.history) - 2 * self.cascade.history_limit
+            if excess > 0:
+                del self.history[:excess]
+        return result
+
+    def _post_chat(self, request):
+        data = json.dumps(request, ensure_ascii=False).encode()
+        url = self.cascade.deepseek_base_url.rstrip('/') + '/chat/completions'
+        req = urllib.request.Request(url, data=data, headers={
+            'Content-Type': 'application/json',
+            'Authorization': f'Bearer {self.cascade.deepseek_api_key}'})
+        with urllib.request.urlopen(req, timeout=self.cascade.deepseek_timeout_seconds) as response:
+            body = json.loads(response.read())
+        return body
+
+    async def _deepseek_complete(self, question, turn):
+        messages = ([{'role': 'system', 'content': self.cascade.system_role}]
+                    + list(self.history) + [{'role': 'user', 'content': question}])
+        request = {'model': self.cascade.deepseek_model, 'messages': messages,
+                   'max_tokens': self.cascade.deepseek_max_tokens,
+                   'temperature': self.cascade.deepseek_temperature, 'stream': False}
+        turn.event('llm_request', model=self.cascade.deepseek_model, messages=len(messages))
+        try:
+            body = await asyncio.wait_for(asyncio.to_thread(self._post_chat, request),
+                                          self.cascade.deepseek_timeout_seconds)
+            text = body['choices'][0]['message']['content'].strip()
+            turn.event('llm_response', usage=self._redact(body.get('usage', {})))
+            return text
+        except Exception as exc:
+            raise CascadeError(f'DeepSeek request failed: {self._redact(exc)}') from exc
+
+    async def _tts_recv(self, ws):
+        event = tts_decode(await ws.recv())
+        if event.error_code is not None or event.event in (51, 153):
+            raise CascadeError(f'TTS error {event.error_code}: {self._redact(event.payload)}')
+        return event
+
+    async def _expect(self, ws, expected):
+        while True:
+            event = await self._tts_recv(ws)
+            self.journal.emit('tts_event', event_id=event.event,
+                              payload=self._redact(event.payload) if isinstance(event.payload, dict) else len(event.payload))
+            if event.event == expected:
+                return event
+
+    async def _synthesize(self, text, turn):
+        headers, connect_id = self._auth_headers(self.cascade.tts_resource_id)
+        ws = await connect(self.cascade.tts_endpoint, additional_headers=headers,
+                           open_timeout=10, close_timeout=2, ping_interval=20,
+                           max_size=8 * 1024 * 1024, max_queue=64, proxy=None)
+        self.journal.emit('tts_connected', connect_id=connect_id,
+                          log_id=ws.response.headers.get('X-Tt-Logid'))
+        session_id = str(uuid.uuid4())
+
+        async def run():
+            await ws.send(encode(1))
+            await self._expect(ws, 50)
+            await ws.send(encode(100, {
+                'user': {'uid': 'walkie-radio'},
+                'req_params': {'speaker': self.cascade.tts_speaker,
+                               'audio_params': {'format': 'pcm',
+                                                'sample_rate': self.cascade.tts_sample_rate},
+                               'speech_rate': self.cascade.tts_speech_rate}}, session_id))
+            await self._expect(ws, 150)
+            for piece in split_sentences(text):
+                await ws.send(encode(200, {
+                    'user': {'uid': 'walkie-radio'}, 'event': 200,
+                    'namespace': 'BidirectionalTTS', 'req_params': {'text': piece}}, session_id))
+            await ws.send(encode(102, {}, session_id))
+            turn.event('tts_requested', speaker=self.cascade.tts_speaker,
+                       pieces=len(split_sentences(text)))
+            while True:
+                event = await self._tts_recv(ws)
+                if event.event == 352:
+                    if not isinstance(event.payload, (bytes, bytearray)):
+                        raise CascadeError('Expected PCM bytes for TTSResponse')
+                    if len(self.reply.audio) + len(event.payload) > self.cascade.tts_sample_rate * 2 * 60:
+                        raise CascadeError('Reply exceeded 60-second buffer limit')
+                    if not self.reply.audio:
+                        turn.event('first_reply_audio')
+                    self.reply.audio.extend(event.payload)
+                    turn.audio('reply', bytes(event.payload))
+                elif event.event == 351:
+                    self.reply.sentence_ends.append(len(self.reply.audio))
+                elif event.event == 152:
+                    turn.event('reply_audio_complete')
+                    return
+                else:
+                    self.journal.emit('tts_event', event_id=event.event,
+                                      payload=self._redact(event.payload) if isinstance(event.payload, dict) else len(event.payload))
+
+        try:
+            await asyncio.wait_for(run(), self.settings.reply_timeout_seconds)
+        finally:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    async def close(self, reset=False):
+        if self.collector:
+            self.collector.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self.collector
+            self.collector = None
+        if self.asr:
+            with contextlib.suppress(Exception):
+                await self.asr.close()
+            self.asr = None
+        self.pending.clear()
+        self.reply = None
+        self.ws = None
+        if reset:
+            self.history.clear()
