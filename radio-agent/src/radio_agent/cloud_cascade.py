@@ -41,7 +41,17 @@ SAUC_FLAGS_LAST = 0b0010
 
 SYSTEM_ROLE = ('你是通过对讲机交流的中文语音助手。先直接回答问题，通常只说一到三句，'
                '尽量在十五秒内说完。不要使用Markdown、表格或长列表。听不清时简短请对方重说。'
-               '使用清楚自然的普通话，语气友好，表达简洁。')
+               '使用清楚自然的普通话，语气友好，表达简洁。'
+               '不要凭训练记忆编造今天的日期或过时新闻；实时信息请联网核实。')
+_WEEKDAYS = '一二三四五六日'
+
+
+def build_system_role(base, now=None):
+    """Append the device-local calendar date so short voice questions like 今天几号 do not hallucinate."""
+    now = now or time.localtime()
+    hint = (f'今天是{now.tm_year}年{now.tm_mon}月{now.tm_mday}日星期{_WEEKDAYS[now.tm_wday]}'
+            f'（设备本地时间）。问到今天/现在的日期或时间时直接用这条，不要猜。')
+    return f'{base} {hint}'.strip()
 
 
 class CascadeError(RuntimeError):
@@ -211,8 +221,12 @@ class CascadeSettings:
         return cls(**args)
 
 
-def iter_sse_content(lines):
-    """Yield text deltas from an OpenAI-style SSE stream ('data: {...}' lines, ends with [DONE])."""
+def iter_sse_content(lines, stats=None):
+    """Yield text deltas from an OpenAI-style SSE stream ('data: {...}' lines, ends with [DONE]).
+
+    DeepSeek web-tool progress arrives beside delta as choices[0].server_tool_event; when
+    stats is a dict, count those events so the journal can show whether a search ran.
+    """
     for raw in lines:
         line = (raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else raw).strip()
         if not line.startswith('data:'):
@@ -220,10 +234,17 @@ def iter_sse_content(lines):
         payload = line[5:].strip()
         if payload == '[DONE]':
             return
-        choices = json.loads(payload).get('choices') or []
+        body = json.loads(payload)
+        choices = body.get('choices') or []
         if not choices:
             continue
-        content = (choices[0].get('delta') or {}).get('content')
+        choice = choices[0]
+        event = choice.get('server_tool_event')
+        if stats is not None and isinstance(event, dict):
+            stats['web_search_events'] = stats.get('web_search_events', 0) + 1
+            if event.get('type') == 'call_started':
+                stats['web_search_calls'] = stats.get('web_search_calls', 0) + 1
+        content = (choice.get('delta') or {}).get('content')
         if content:
             yield content
 
@@ -537,7 +558,7 @@ class CascadeClient:
             request['tools'] = [{'type': 'deepseek_web_search'}]
         return request
 
-    def _chat_pieces(self, request):
+    def _chat_pieces(self, request, stats=None):
         """Blocking generator of DeepSeek text deltas; runs in a worker thread."""
         data = json.dumps(request, ensure_ascii=False).encode()
         url = self.cascade.deepseek_base_url.rstrip('/') + '/chat/completions'
@@ -546,9 +567,9 @@ class CascadeClient:
             'Accept': 'text/event-stream',
             'Authorization': f'Bearer {self.cascade.deepseek_api_key}'})
         with urllib.request.urlopen(req, timeout=self.cascade.deepseek_timeout_seconds) as response:
-            yield from iter_sse_content(response)
+            yield from iter_sse_content(response, stats)
 
-    async def _stream_chat(self, request):
+    async def _stream_chat(self, request, stats=None):
         """Async generator over DeepSeek text deltas. Each wait is bounded by the idle timeout."""
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
@@ -556,7 +577,7 @@ class CascadeClient:
 
         def worker():
             try:
-                for piece in self._chat_pieces(request):
+                for piece in self._chat_pieces(request, stats):
                     loop.call_soon_threadsafe(queue.put_nowait, piece)
             except BaseException as exc:
                 loop.call_soon_threadsafe(queue.put_nowait, exc)
@@ -589,16 +610,17 @@ class CascadeClient:
 
     async def _answer_streamed(self, question, turn, reply):
         """LLM -> TTS pipeline: each finished sentence goes to TTS while DeepSeek keeps writing."""
-        messages = ([{'role': 'system', 'content': self.cascade.system_role}]
+        system = build_system_role(self.cascade.system_role)
+        messages = ([{'role': 'system', 'content': system}]
                     + list(self.history) + [{'role': 'user', 'content': question}])
         request = self._chat_request(messages)
         tts = _TtsStream(self, turn, reply)
         opening = asyncio.create_task(asyncio.wait_for(tts.open(), self.settings.reply_timeout_seconds))
-        splitter, parts = SentenceSplitter(), []
+        splitter, parts, stats = SentenceSplitter(), [], {}
         turn.event('llm_request', model=request['model'], messages=len(messages),
                    web_search=bool(self.cascade.deepseek_web_search), thinking='disabled', stream=True)
         try:
-            async for piece in self._stream_chat(request):
+            async for piece in self._stream_chat(request, stats):
                 if not parts:
                     turn.event('llm_first_text')
                 parts.append(piece)
@@ -609,7 +631,9 @@ class CascadeClient:
                 await opening
                 await tts.send(sentence)
             text = ''.join(parts).strip()
-            turn.event('llm_response', chars=len(text))
+            turn.event('llm_response', chars=len(text),
+                       web_search_events=stats.get('web_search_events', 0),
+                       web_search_calls=stats.get('web_search_calls', 0))
             if not text:
                 raise CascadeError('LLM returned empty text')
             await opening

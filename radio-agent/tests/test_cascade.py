@@ -3,6 +3,7 @@ import gzip
 import json
 import struct
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,8 +12,9 @@ from websockets.asyncio.server import serve
 
 from radio_agent.protocol import encode
 from radio_agent.cloud_cascade import (
-    CascadeClient, CascadeError, CascadeSettings, SentenceSplitter, sauc_json_request,
-    sauc_audio_request, sauc_decode, tts_decode, split_sentences, iter_sse_content)
+    CascadeClient, CascadeError, CascadeSettings, SentenceSplitter, build_system_role,
+    sauc_json_request, sauc_audio_request, sauc_decode, tts_decode, split_sentences,
+    iter_sse_content)
 
 
 def parse_sauc(frame):
@@ -122,6 +124,24 @@ class FrameTests(unittest.TestCase):
                  b'data: [DONE]\n',
                  'data: {"choices":[{"delta":{"content":"不该出现"}}]}\n'.encode()]
         self.assertEqual(list(iter_sse_content(lines)), ['你', '好'])
+
+    def test_sse_stream_counts_web_search_tool_events(self):
+        lines = [
+            b'data: {"choices":[{"delta":{},"server_tool_event":{"type":"call_started","step":0}}]}\n',
+            'data: {"choices":[{"delta":{"content":"今天"}}]}\n'.encode(),
+            b'data: {"choices":[{"delta":{},"server_tool_event":{"type":"call_completed","step":0}}]}\n',
+            b'data: [DONE]\n',
+        ]
+        stats = {}
+        self.assertEqual(list(iter_sse_content(lines, stats)), ['今天'])
+        self.assertEqual(stats['web_search_events'], 2)
+        self.assertEqual(stats['web_search_calls'], 1)
+
+    def test_build_system_role_includes_local_calendar_date(self):
+        now = time.struct_time((2026, 12, 14, 15, 0, 0, 6, 348, -1))  # Sunday
+        text = build_system_role('短提示。', now)
+        self.assertIn('2026年12月14日星期日', text)
+        self.assertIn('短提示。', text)
 
     def test_sentence_splitter_is_incremental_split_sentences(self):
         splitter, pieces = SentenceSplitter(limit=12), []
