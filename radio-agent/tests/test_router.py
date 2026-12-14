@@ -185,7 +185,7 @@ class RouterCascadeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await router.begin(turn)
             for _ in range(10):
                 await router.send_audio(b'\x00\x01' * 320)
-            with patch.object(CascadeClient, '_post_chat',
+            with patch.object(CascadeClient, '_answer_streamed',
                               side_effect=AssertionError('LLM must not run for switch commands')):
                 reply = await router.finish_input()
 

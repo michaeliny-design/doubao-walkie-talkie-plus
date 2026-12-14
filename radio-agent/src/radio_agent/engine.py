@@ -11,10 +11,25 @@ from aioc.config import inspect
 
 from .audio import Capture, Segmenter, UplinkResampler, read_wav, resample, write_wav
 from .cloud import RealtimeClient
+from .wake import WakeGate
 
 
 class InputTooLong(RuntimeError):
     pass
+
+
+def is_fatal_run_error(exc, once=False):
+    """Timeouts and ordinary turn errors recover; device loss and transmit failures stop the run."""
+    if once:
+        return True
+    if isinstance(exc, device.DeviceDisconnected):
+        return True
+    if 'Transmit failed' in str(exc):
+        return True
+    # TimeoutError is an OSError subclass, but a missed cloud reply is not a device failure.
+    if isinstance(exc, OSError) and not isinstance(exc, TimeoutError):
+        return True
+    return False
 
 
 def verify_radio():
@@ -92,9 +107,45 @@ class Engine:
     def __init__(self, settings, journal, client=None):
         self.settings, self.journal = settings, journal
         self.client = client or RealtimeClient(settings, journal)
+        self.gate = WakeGate(settings)
+        self._follow_up_pending = False
+        # Clients check the gate as soon as ASR is final, to skip/stop the cloud reply.
+        self.client.gate = self.gate
         self.conversation_id = uuid.uuid4().hex
         self.reset_requested = False
         self.last_activity = time.monotonic()
+        self._pending_frames = []
+
+    def _client_ready(self):
+        """True when the active backend already has a session, not just the router wrapper."""
+        client = self.client
+        backends = getattr(client, 'clients', None)
+        active = getattr(client, 'active', None)
+        if backends is not None and active in backends:
+            return getattr(backends[active], 'ws', None) is not None
+        return getattr(client, 'ws', None) is not None
+
+    async def _pump(self, capture, awaitable):
+        """Keep reading capture while a cloud call runs, so the queue cannot overflow."""
+        task = asyncio.ensure_future(awaitable)
+        buffered = []
+        try:
+            while not task.done():
+                try:
+                    buffered.append(await asyncio.wait_for(capture.read(), 0.05))
+                except TimeoutError:
+                    pass
+            await task
+            drain = getattr(capture, 'drain_nowait', None)
+            if drain is not None:
+                buffered.extend(drain())
+            return buffered
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
 
     async def reset(self, reason):
         await self.client.close(reset=True)
@@ -103,8 +154,12 @@ class Engine:
         self.last_activity = time.monotonic()
         self.journal.emit('context_reset', reason=reason, conversation_id=self.conversation_id)
 
+    async def _prepare_turn(self, turn):
+        await self.connect()
+        await self.client.begin(turn)
+
     async def connect(self):
-        if self.client.ws is not None:
+        if self._client_ready():
             return
         for attempt in range(5):
             try:
@@ -134,6 +189,22 @@ class Engine:
         turn.save()
         turn.event('waiting_reply')
         reply = await self.client.finish_input()
+        # Safety net: whatever the backend did, never key PTT without the wake word.
+        ignored = getattr(reply, 'ignored', False) or reply.turn.data.get('wake_word') == 'missing'
+        if not ignored and 'wake_word' not in reply.turn.data:
+            ignored = not self.gate(reply.turn.data.get('user_text', ''), reply.turn)
+        if ignored:
+            reason = getattr(reply, 'ignored_reason', None)
+            if reason == 'empty_transcript' or not (turn.data.get('user_text') or '').strip():
+                turn.data['transmission'] = 'skipped_empty_transcript'
+                turn.finish('ignored_empty_transcript')
+                self.journal.emit('ignored_empty_transcript', turn.turn_id)
+                return
+            turn.data['transmission'] = 'skipped_no_wake_word'
+            turn.finish('ignored_no_wake_word')
+            self.journal.emit('ignored_no_wake_word', turn.turn_id,
+                              text=turn.data.get('user_text', ''), wake_word=self.gate.word)
+            return
         data, truncated = prepare_transmission(reply, self.settings)
         path = turn.path / 'tx.wav'
         write_wav(path, data, 48000)
@@ -148,6 +219,9 @@ class Engine:
             turn.data['transmission'] = 'completed_with_underflow' if result['underflows'] else 'completed'
             if truncated:
                 turn.data['transmission'] += '_truncated'
+            # Start the follow-up clock when we are listening again, not here:
+            # a reconnect before listening would otherwise eat into the 30 seconds.
+            self._follow_up_pending = True
         else:
             turn.data['transmission'] = 'not_requested'
         turn.finish('completed')
@@ -196,23 +270,48 @@ class Engine:
             self.journal.emit('listening')
             while True:
                 if not turn and (self.reset_requested or time.monotonic() - self.last_activity > self.settings.idle_reset_seconds):
-                    await self.reset('requested' if self.reset_requested else 'idle_timeout')
+                    async def reset_and_connect():
+                        await self.reset('requested' if self.reset_requested else 'idle_timeout')
+                        await self.connect()
+                    self._pending_frames.extend(await self._pump(capture, reset_and_connect()))
                 try:
-                    frame = await capture.read()
+                    if self._pending_frames:
+                        frame = self._pending_frames.pop(0)
+                    else:
+                        frame = await capture.read()
                     kind, frames = segmenter.feed(frame)
                     if kind == 'start':
                         turn = self.journal.new_turn(self.conversation_id)
                         converter = UplinkResampler()
                         for chunk in frames:
                             turn.audio('rx', chunk)
-                        await self.connect()
-                        await self.client.begin(turn)
+                        extra = await self._pump(capture, self._prepare_turn(turn))
+                        await self.upload(turn, converter, frames, final=False, record_rx=False)
+                        frames = []
+                        ended_in_buffer = False
+                        for extra_frame in extra:
+                            if ended_in_buffer:
+                                # Speech after this utterance ended while we were connecting.
+                                # Keep it for the next turn instead of throwing it away.
+                                self._pending_frames.append(extra_frame)
+                                continue
+                            more_kind, more_frames = segmenter.feed(extra_frame)
+                            frames.extend(more_frames)
+                            if more_kind in ('end', 'limit'):
+                                kind = more_kind
+                                ended_in_buffer = True
                     if turn and frames:
-                        await self.upload(turn, converter, frames, final=kind == 'end', record_rx=kind != 'start')
+                        extra_upload = await self._pump(
+                            capture,
+                            self.upload(turn, converter, frames, final=kind == 'end', record_rx=True))
+                        if extra_upload:
+                            self._pending_frames.extend(extra_upload)
                     if kind == 'limit':
                         raise InputTooLong('Input exceeded duration limit; waiting for quiet before listening again')
                     if kind == 'end':
                         turn.event('input_ended', reason='silence')
+                        # Keep audio already captured before we stop listening for the reply.
+                        self._pending_frames.extend(capture.drain_nowait())
                         capture.set_accepting(False)
                         self.journal.emit('input_paused', reason='waiting_and_transmitting')
                         await self.respond(turn, transmit=True)
@@ -221,6 +320,12 @@ class Engine:
                             return
                         await asyncio.sleep(self.settings.guard_seconds)
                         capture.set_accepting(True)
+                        if not self._client_ready():
+                            self._pending_frames.extend(await self._pump(capture, self.connect()))
+                        if self._follow_up_pending:
+                            self._follow_up_pending = False
+                            self.gate.open_follow_up()
+                            self.journal.emit('follow_up_opened', seconds=self.gate.follow_up_seconds)
                         self.journal.emit('listening')
                 except Exception as exc:
                     capture.set_accepting(False)
@@ -231,7 +336,7 @@ class Engine:
                         turn = None
                     self.journal.emit('recovering', error=self.settings.redact(exc))
                     await self.reset('turn_or_device_error')
-                    if once or isinstance(exc, (device.DeviceDisconnected, OSError)) or 'Transmit failed' in str(exc):
+                    if is_fatal_run_error(exc, once=once):
                         raise
                     segmenter.reset()
                     capture.close()
@@ -245,6 +350,10 @@ class Engine:
                         quiet = 0
                         while quiet * 0.02 < self.settings.silence_seconds:
                             quiet = 0 if segmenter.is_speech(await capture.read()) else quiet + 1
+                    if self._follow_up_pending:
+                        self._follow_up_pending = False
+                        self.gate.open_follow_up()
+                        self.journal.emit('follow_up_opened', seconds=self.gate.follow_up_seconds)
                     self.journal.emit('listening')
         finally:
             capture.close()

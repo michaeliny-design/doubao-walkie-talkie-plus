@@ -182,7 +182,9 @@ class CloudIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             async with serve(service, '127.0.0.1', 0) as server:
                 port = server.sockets[0].getsockname()[1]
-                settings = Settings(api_key='test-key', endpoint=f'ws://127.0.0.1:{port}', log_dir=Path(directory))
+                # Plain '你好' has no wake word; this test covers the ungated roundtrip.
+                settings = Settings(api_key='test-key', endpoint=f'ws://127.0.0.1:{port}', log_dir=Path(directory),
+                                    wake_required=False)
                 journal = Journal(settings, 'integration')
                 source = Path(directory) / 'source.wav'
                 write_wav(source, b'\0\0' * 4800, 48000)

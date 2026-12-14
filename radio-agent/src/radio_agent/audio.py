@@ -104,8 +104,16 @@ class Segmenter:
 
 
 class Capture:
+    """Microphone frames are stored by the audio callback thread itself.
+
+    The old path asked the asyncio loop to enqueue each 20 ms frame into a
+    250-frame (5 second) queue. If the loop was busy connecting to the cloud,
+    those scheduled callbacks piled up and the queue overflowed, which discarded
+    the turn. A deque append from the PortAudio thread does not wait for the
+    event loop, so a slow reconnect cannot fill a small queue and drop speech.
+    """
     def __init__(self):
-        self.queue = asyncio.Queue(maxsize=250)
+        self.frames = deque()
         self.accepting = True
         self.error = None
         self.generation = 0
@@ -114,27 +122,27 @@ class Capture:
     def set_accepting(self, value):
         self.accepting = value
         self.generation += 1
-        while not self.queue.empty():
-            self.queue.get_nowait()
+        self.drain_nowait()
         self.error = None
+
+    def drain_nowait(self):
+        frames = []
+        while self.frames:
+            try:
+                frames.append(self.frames.popleft())
+            except IndexError:
+                break
+        return frames
 
     def open(self):
         self.guard = ConnectionGuard()
-        loop = asyncio.get_running_loop()
-
-        def deliver(data, status, generation):
-            if not self.accepting or generation != self.generation:
-                return
-            if status:
-                self.error = RuntimeError(f'AIOC capture status: {status}')
-            if self.queue.full():
-                self.error = RuntimeError('Capture queue overflow; turn discarded rather than dropping audio')
-            else:
-                self.queue.put_nowait(data)
 
         def callback(indata, frames, timing, status):
-            if self.accepting:
-                loop.call_soon_threadsafe(deliver, bytes(indata), str(status) if status else '', self.generation)
+            if not self.accepting:
+                return
+            # Keep the audio even if PortAudio reports a status. A status used to
+            # become a fatal error and throw the turn away.
+            self.frames.append(bytes(indata))
 
         self.stream = sd.RawInputStream(device=audio_device('input'), channels=1, samplerate=RATE,
                                         dtype='int16', blocksize=FRAME_SAMPLES, callback=callback)
@@ -143,13 +151,17 @@ class Capture:
 
     async def read(self):
         self.guard.check()
-        if self.error:
-            raise self.error
-        data = await asyncio.wait_for(self.queue.get(), 2)
-        self.guard.check()
-        if self.error:
-            raise self.error
-        return data
+        deadline = asyncio.get_running_loop().time() + 2
+        while True:
+            try:
+                return self.frames.popleft()
+            except IndexError:
+                pass
+            if self.error:
+                raise self.error
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError()
+            await asyncio.sleep(0.005)
 
     def close(self):
         self.set_accepting(False)

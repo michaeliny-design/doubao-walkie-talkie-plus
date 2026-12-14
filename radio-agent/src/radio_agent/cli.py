@@ -1,6 +1,11 @@
 import argparse
 import asyncio
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+import getpass
 import json
 import os
 from pathlib import Path
@@ -8,22 +13,53 @@ import signal
 import tempfile
 
 from .settings import Settings
-from .backend import make_client
 from .journal import Journal
 from .engine import Engine, listen_only, verify_radio
+from .router import RouterClient
 
 DEFAULT_ENV = Path(__file__).resolve().parents[2] / '.env'
+
+
+def _on_signal(loop, name, callback):
+    """Unix signal hooks; Windows has no SIGHUP and its event loop has no add_signal_handler."""
+    number = getattr(signal, name, None)
+    if number is None:
+        return
+    try:
+        loop.add_signal_handler(number, callback)
+    except (NotImplementedError, RuntimeError):
+        pass  # Ctrl+C still raises KeyboardInterrupt on Windows
+
+
+def _acquire_lock():
+    """One application process per user; fcntl on Unix, msvcrt on Windows."""
+    owner = os.getuid() if hasattr(os, 'getuid') else getpass.getuser()
+    lock_path = Path(tempfile.gettempdir()) / f'walkie-radio-agent-{owner}.lock'
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+    lock = os.fdopen(os.open(lock_path, flags, 0o600), 'w')
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        lock.close()
+        raise RuntimeError('Another radio-agent process is running') from None
+    return lock
 
 
 async def execute(args, settings, journal):
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
-    loop.add_signal_handler(signal.SIGTERM, task.cancel)
+    _on_signal(loop, 'SIGTERM', task.cancel)
     if args.command == 'listen':
         await listen_only(settings, journal, args.seconds)
         return
-    engine = Engine(settings, journal, client=make_client(settings, journal, args.env_file))
-    loop.add_signal_handler(signal.SIGHUP, lambda: setattr(engine, 'reset_requested', True))
+    if args.command == 'run':
+        engine = Engine(settings, journal, client=RouterClient(settings, journal, args.env_file))
+    else:
+        engine = Engine(settings, journal)
+    _on_signal(loop, 'SIGHUP', lambda: setattr(engine, 'reset_requested', True))
     if args.command == 'run':
         if args.seconds:
             try:
@@ -69,13 +105,7 @@ def main():
         if args.command != 'listen':
             settings.require_credentials()
         # One application process per user, regardless of chosen log directory.
-        lock_path = Path(tempfile.gettempdir()) / f'walkie-radio-agent-{os.getuid()}.lock'
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        lock = os.fdopen(descriptor, 'w')
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('Another radio-agent process is running') from None
+        lock = _acquire_lock()
         journal = Journal(settings, args.command)
         asyncio.run(execute(args, settings, journal))
         journal.emit('run_finished')

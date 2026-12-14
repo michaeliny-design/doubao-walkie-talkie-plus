@@ -48,17 +48,22 @@ class CascadeError(RuntimeError):
     pass
 
 
-def sauc_json_request(payload):
+def sauc_json_request(payload, sequence=1):
     data = gzip.compress(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode())
-    header = bytes((0x11, SAUC_FULL_CLIENT << 4 | SAUC_FLAGS_NONE, 0x11, 0))
-    return header + struct.pack('>I', len(data)) + data
+    header = bytes((0x11, SAUC_FULL_CLIENT << 4 | SAUC_FLAGS_SEQUENCE, 0x11, 0))
+    return header + struct.pack('>i', sequence) + struct.pack('>I', len(data)) + data
 
 
-def sauc_audio_request(pcm, final=False):
-    data = gzip.compress(pcm) if pcm else b''
-    method = 0x01 if pcm else 0x00
-    header = bytes((0x11, SAUC_AUDIO_ONLY << 4 | (SAUC_FLAGS_LAST if final else SAUC_FLAGS_NONE), method, 0))
-    return header + struct.pack('>I', len(data)) + data
+def sauc_audio_request(pcm, sequence, final=False):
+    # Official 负包: flags 0b0011 and a negative sequence. Always gzip the payload.
+    data = gzip.compress(pcm or b'')
+    if final:
+        flags = SAUC_FLAGS_SEQUENCE | SAUC_FLAGS_LAST
+        sequence = -abs(sequence)
+    else:
+        flags = SAUC_FLAGS_SEQUENCE
+    header = bytes((0x11, SAUC_AUDIO_ONLY << 4 | flags, 0x01, 0))
+    return header + struct.pack('>i', sequence) + struct.pack('>I', len(data)) + data
 
 
 def sauc_decode(frame):
@@ -97,6 +102,25 @@ def sauc_decode(frame):
     return kind, sequence, bool(flags & SAUC_FLAGS_LAST), payload
 
 
+
+def asr_text(payload):
+    """Extract transcript from a sauc result, which may be a dict or a list."""
+    if not isinstance(payload, dict):
+        return ''
+    result = payload.get('result')
+    if isinstance(result, dict):
+        text = (result.get('text') or '').strip()
+        if text:
+            return text
+        utterances = result.get('utterances') or []
+        if isinstance(utterances, list):
+            return ''.join((item.get('text') or '') for item in utterances if isinstance(item, dict)).strip()
+        return ''
+    if isinstance(result, list) and result and isinstance(result[0], dict):
+        return (result[0].get('text') or '').strip()
+    return ''
+
+
 def tts_decode(frame):
     try:
         return protocol_decode(frame)
@@ -132,7 +156,8 @@ class CascadeSettings:
     backend: str = 'e2e'
     deepseek_api_key: str = field(default='', repr=False)
     deepseek_base_url: str = 'https://api.deepseek.com'
-    deepseek_model: str = 'deepseek-chat'
+    deepseek_model: str = 'deepseek-flash'
+    deepseek_web_search: bool = True
     deepseek_max_tokens: int = 200
     deepseek_temperature: float = 1.0
     deepseek_timeout_seconds: float = 30
@@ -177,7 +202,130 @@ class CascadeSettings:
             value = env.get(name)
             if value:
                 args[key] = float(value) if key in ('deepseek_temperature', 'deepseek_timeout_seconds', 'asr_send_interval') else int(value)
+        flag = env.get('DEEPSEEK_WEB_SEARCH')
+        if flag:
+            normalized = flag.strip().lower()
+            if normalized not in ('1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'):
+                raise ValueError('DEEPSEEK_WEB_SEARCH must be true/false (1/0, on/off)')
+            args['deepseek_web_search'] = normalized in ('1', 'true', 'yes', 'on')
         return cls(**args)
+
+
+def iter_sse_content(lines):
+    """Yield text deltas from an OpenAI-style SSE stream ('data: {...}' lines, ends with [DONE])."""
+    for raw in lines:
+        line = (raw.decode('utf-8', errors='replace') if isinstance(raw, bytes) else raw).strip()
+        if not line.startswith('data:'):
+            continue
+        payload = line[5:].strip()
+        if payload == '[DONE]':
+            return
+        choices = json.loads(payload).get('choices') or []
+        if not choices:
+            continue
+        content = (choices[0].get('delta') or {}).get('content')
+        if content:
+            yield content
+
+
+class SentenceSplitter:
+    """Incremental split_sentences(): returns complete pieces as the LLM text arrives."""
+
+    def __init__(self, limit=80):
+        self.limit = limit
+        self.buffer = ''
+
+    def feed(self, text):
+        pieces = []
+        for char in text:
+            self.buffer += char
+            if char in '。！？；!?;\n' or len(self.buffer) >= self.limit:
+                pieces.append(self.buffer)
+                self.buffer = ''
+        return pieces
+
+    def flush(self):
+        piece, self.buffer = self.buffer, ''
+        return [piece] if piece else []
+
+
+class _TtsStream:
+    """One TTS 2.0 bidirectional session. Text can be streamed in while the LLM is still writing."""
+
+    def __init__(self, client, turn, reply):
+        self.client, self.turn, self.reply = client, turn, reply
+        self.ws = None
+        self.session_id = str(uuid.uuid4())
+        self.reader = None
+        self.pieces = 0
+
+    async def open(self):
+        c = self.client
+        headers, connect_id = c._auth_headers(c.cascade.tts_resource_id)
+        self.ws = await connect(c.cascade.tts_endpoint, additional_headers=headers,
+                                open_timeout=10, close_timeout=2, ping_interval=20,
+                                max_size=8 * 1024 * 1024, max_queue=64, proxy=None)
+        c.journal.emit('tts_connected', connect_id=connect_id,
+                       log_id=self.ws.response.headers.get('X-Tt-Logid'))
+        await self.ws.send(encode(1))
+        await c._expect(self.ws, 50)
+        await self.ws.send(encode(100, {
+            'user': {'uid': 'walkie-radio'},
+            'req_params': {'speaker': c.cascade.tts_speaker,
+                           'audio_params': {'format': 'pcm',
+                                            'sample_rate': c.cascade.tts_sample_rate},
+                           'speech_rate': c.cascade.tts_speech_rate}}, self.session_id))
+        await c._expect(self.ws, 150)
+        self.turn.event('tts_ready')
+        self.reader = asyncio.create_task(self._read())
+
+    async def send(self, piece):
+        if not piece:
+            return
+        await self.ws.send(encode(200, {
+            'user': {'uid': 'walkie-radio'}, 'event': 200,
+            'namespace': 'BidirectionalTTS', 'req_params': {'text': piece}}, self.session_id))
+        self.pieces += 1
+
+    async def finish(self):
+        await self.ws.send(encode(102, {}, self.session_id))
+        self.turn.event('tts_requested', speaker=self.client.cascade.tts_speaker, pieces=self.pieces)
+        await self.reader
+
+    async def _read(self):
+        c, reply, turn = self.client, self.reply, self.turn
+        while True:
+            event = await c._tts_recv(self.ws)
+            if event.event == 352:
+                if not isinstance(event.payload, (bytes, bytearray)):
+                    raise CascadeError('Expected PCM bytes for TTSResponse')
+                if len(reply.audio) + len(event.payload) > c.cascade.tts_sample_rate * 2 * 60:
+                    raise CascadeError('Reply exceeded 60-second buffer limit')
+                if not reply.audio:
+                    turn.event('first_reply_audio')
+                reply.audio.extend(event.payload)
+                turn.audio('reply', bytes(event.payload))
+            elif event.event == 351:
+                reply.sentence_ends.append(len(reply.audio))
+            elif event.event == 152:
+                turn.event('reply_audio_complete')
+                return
+            else:
+                c.journal.emit('tts_event', event_id=event.event,
+                               payload=c._redact(event.payload) if isinstance(event.payload, dict)
+                               else len(event.payload))
+
+    async def close(self):
+        if self.reader is not None:
+            if not self.reader.done():
+                self.reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self.reader
+            self.reader = None
+        if self.ws is not None:
+            with contextlib.suppress(Exception):
+                await self.ws.close()
+            self.ws = None
 
 
 class CascadeReply:
@@ -187,6 +335,7 @@ class CascadeReply:
         self.sentence_ends = []
         self.user_final = False
         self.asr_ended = self.chat_ended = self.tts_ended = False
+        self.ignored = False  # set when the wake-word gate rejects this turn
 
     @property
     def complete(self):
@@ -207,6 +356,7 @@ class CascadeClient:
         self.next_send = 0.0
         self.history = []
         self.interceptor = None
+        self.gate = None  # optional wake-word hook: gate(text, turn) -> bool
 
     def _redact(self, text):
         value = str(text)
@@ -222,10 +372,12 @@ class CascadeClient:
             raise ValueError('Missing credentials: fill DEEPSEEK_API_KEY in radio-agent/.env '
                              '(required by RADIO_CLOUD_BACKEND=cascade)')
 
-    def _auth_headers(self, resource_id):
+    def _auth_headers(self, resource_id, sequence=None):
         connect_id = str(uuid.uuid4())
         headers = {'X-Api-Resource-Id': resource_id, 'X-Api-Connect-Id': connect_id,
                    'X-Api-Request-Id': connect_id}
+        if sequence is not None:
+            headers['X-Api-Sequence'] = str(sequence)
         if self.settings.api_key:
             headers['X-Api-Key'] = self.settings.api_key
         else:
@@ -246,17 +398,18 @@ class CascadeClient:
         if self.ws is None:
             await self.open()
         self.reply = CascadeReply(turn)
-        headers, connect_id = self._auth_headers(self.cascade.asr_resource_id)
+        headers, connect_id = self._auth_headers(self.cascade.asr_resource_id, sequence=-1)
         self.asr = await connect(self.cascade.asr_endpoint, additional_headers=headers,
                                   open_timeout=10, close_timeout=2, ping_interval=20,
                                   max_size=8 * 1024 * 1024, max_queue=64, proxy=None)
         self.journal.emit('asr_connected', connect_id=connect_id,
                           log_id=self.asr.response.headers.get('X-Tt-Logid'))
         request = {'user': {'uid': 'walkie-radio'},
-                   'audio': {'format': 'pcm', 'rate': 16000, 'bits': 16, 'channel': 1},
+                   'audio': {'format': 'pcm', 'codec': 'raw', 'rate': 16000, 'bits': 16, 'channel': 1},
                    'request': {'model_name': 'bigmodel', 'enable_itn': True,
                                'enable_punc': True, 'enable_nonstream': True}}
-        await self.asr.send(sauc_json_request(request))
+        await self.asr.send(sauc_json_request(request, sequence=1))
+        self.asr_sequence = 1
         turn.data.update(session_id=connect_id, dialog_id='')
         turn.save()
         self.pending.clear()
@@ -272,13 +425,11 @@ class CascadeClient:
             if isinstance(payload, dict):
                 self.journal.emit('asr_event', sequence=sequence, final=final,
                                   payload=self._redact(payload))
-                results = payload.get('result') or []
-                if results:
-                    text = results[0].get('text', '')
-                    if text:
-                        self.reply.turn.data['user_text'] = text
-                        self.reply.turn.data['user_text_status'] = 'final' if final else 'partial'
-                        self.reply.turn.save()
+                text = asr_text(payload)
+                if text:
+                    self.reply.turn.data['user_text'] = text
+                    self.reply.turn.data['user_text_status'] = 'final' if final else 'partial'
+                    self.reply.turn.save()
             if final:
                 self.reply.asr_ended = True
                 self.reply.user_final = True
@@ -290,7 +441,9 @@ class CascadeClient:
         packet = bytes(self.pending)
         self.pending.clear()
         if packet or final:
-            await asyncio.wait_for(self.asr.send(sauc_audio_request(packet, final=final)), 5)
+            self.asr_sequence += 1
+            frame = sauc_audio_request(packet, self.asr_sequence, final=final)
+            await asyncio.wait_for(self.asr.send(frame), 5)
 
     async def send_audio(self, packet):
         if self.collector.done():
@@ -308,15 +461,29 @@ class CascadeClient:
         await self._flush_audio(final=True)  # trailing audio plus the negative packet
         turn = self.reply.turn
         turn.event('input_committed')
-        result = await asyncio.wait_for(self.collector, self.settings.reply_timeout_seconds)
+        try:
+            result = await asyncio.wait_for(self.collector, self.settings.reply_timeout_seconds)
+        except TimeoutError:
+            seconds = self.settings.reply_timeout_seconds
+            raise CascadeError(f'等待语音识别结果超时（{seconds:g}秒）') from None
         self.collector = None
         if self.asr:
             with contextlib.suppress(Exception):
                 await self.asr.close()
             self.asr = None
-        question = turn.data['user_text']
+        question = turn.data.get('user_text', '')
         if not question:
-            raise CascadeError('ASR produced no text')
+            result.ignored = True
+            result.ignored_reason = 'empty_transcript'
+            turn.event('reply_suppressed', reason='empty_transcript')
+            return result
+        if self.gate is not None:
+            # Wake-word gate runs before DeepSeek/TTS: an ignored turn costs no LLM call.
+            if not self.gate(question, turn):
+                result.ignored = True
+                turn.event('reply_suppressed', reason='no_wake_word')
+                return result
+            question = turn.data.get('command_text') or question
         if not result.user_final:
             turn.event('transcript_incomplete', role='user')
 
@@ -324,18 +491,15 @@ class CascadeClient:
         if self.interceptor is not None:
             intercepted = await self.interceptor(question, turn)
         if intercepted is None:
-            text = await self._deepseek_complete(question, turn)
-            if not text:
-                raise CascadeError('LLM returned empty text')
+            text = await self._answer_streamed(question, turn, result)
         else:
             text = intercepted
-        turn.data['assistant_text'] = text
-        turn.data['assistant_text_status'] = 'final'
-        turn.data['spoken_text'] = text
-        turn.save()
-        turn.event('text_complete')
-
-        await self._synthesize(text, turn)
+            turn.data['assistant_text'] = text
+            turn.data['assistant_text_status'] = 'final'
+            turn.data['spoken_text'] = text
+            turn.save()
+            turn.event('text_complete')
+            await self._speak_text(text, turn, result)
         if not result.audio:
             raise CascadeError('Cloud returned no reply audio')
         result.chat_ended = True
@@ -348,31 +512,131 @@ class CascadeClient:
                 del self.history[:excess]
         return result
 
-    def _post_chat(self, request):
+    async def speak(self, text, turn):
+        """Synthesize a fixed line with the cascade TTS only (no ASR, no LLM).
+
+        Used by the router to confirm a voice command in the same turn. Returns
+        a CascadeReply whose audio/sentence_ends the caller can air."""
+        reply = CascadeReply(turn)
+        await self._speak_text(text, turn, reply)
+        if not reply.audio:
+            raise CascadeError('TTS returned no audio')
+        return reply
+
+    def _chat_request(self, messages):
+        model = self.cascade.deepseek_model
+        # The web-search server tool is documented for deepseek-flash. The old
+        # deepseek-chat name does not get that tool, so remap it when search is on.
+        if self.cascade.deepseek_web_search and model == 'deepseek-chat':
+            model = 'deepseek-flash'
+        request = {'model': model, 'messages': messages,
+                   'max_tokens': self.cascade.deepseek_max_tokens,
+                   'temperature': self.cascade.deepseek_temperature, 'stream': True,
+                   'thinking': {'type': 'disabled'}}
+        if self.cascade.deepseek_web_search:
+            request['tools'] = [{'type': 'deepseek_web_search'}]
+        return request
+
+    def _chat_pieces(self, request):
+        """Blocking generator of DeepSeek text deltas; runs in a worker thread."""
         data = json.dumps(request, ensure_ascii=False).encode()
         url = self.cascade.deepseek_base_url.rstrip('/') + '/chat/completions'
         req = urllib.request.Request(url, data=data, headers={
             'Content-Type': 'application/json',
+            'Accept': 'text/event-stream',
             'Authorization': f'Bearer {self.cascade.deepseek_api_key}'})
         with urllib.request.urlopen(req, timeout=self.cascade.deepseek_timeout_seconds) as response:
-            body = json.loads(response.read())
-        return body
+            yield from iter_sse_content(response)
 
-    async def _deepseek_complete(self, question, turn):
+    async def _stream_chat(self, request):
+        """Async generator over DeepSeek text deltas. Each wait is bounded by the idle timeout."""
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+        done = object()
+
+        def worker():
+            try:
+                for piece in self._chat_pieces(request):
+                    loop.call_soon_threadsafe(queue.put_nowait, piece)
+            except BaseException as exc:
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            else:
+                loop.call_soon_threadsafe(queue.put_nowait, done)
+
+        worker_task = asyncio.create_task(asyncio.to_thread(worker))
+        timeout = self.cascade.deepseek_timeout_seconds
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout)
+                except TimeoutError:
+                    raise CascadeError(f'DeepSeek stream stalled for {timeout:g}s') from None
+                if item is done:
+                    return
+                if isinstance(item, BaseException):
+                    raise CascadeError(f'DeepSeek request failed: {self._redact(item)}') from item
+                yield item
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+
+    async def _finish_tts(self, tts):
+        try:
+            await asyncio.wait_for(tts.finish(), self.settings.reply_timeout_seconds)
+        except TimeoutError:
+            seconds = self.settings.reply_timeout_seconds
+            raise CascadeError(f'等待语音合成超时（{seconds:g}秒）') from None
+
+    async def _answer_streamed(self, question, turn, reply):
+        """LLM -> TTS pipeline: each finished sentence goes to TTS while DeepSeek keeps writing."""
         messages = ([{'role': 'system', 'content': self.cascade.system_role}]
                     + list(self.history) + [{'role': 'user', 'content': question}])
-        request = {'model': self.cascade.deepseek_model, 'messages': messages,
-                   'max_tokens': self.cascade.deepseek_max_tokens,
-                   'temperature': self.cascade.deepseek_temperature, 'stream': False}
-        turn.event('llm_request', model=self.cascade.deepseek_model, messages=len(messages))
+        request = self._chat_request(messages)
+        tts = _TtsStream(self, turn, reply)
+        opening = asyncio.create_task(asyncio.wait_for(tts.open(), self.settings.reply_timeout_seconds))
+        splitter, parts = SentenceSplitter(), []
+        turn.event('llm_request', model=request['model'], messages=len(messages),
+                   web_search=bool(self.cascade.deepseek_web_search), thinking='disabled', stream=True)
         try:
-            body = await asyncio.wait_for(asyncio.to_thread(self._post_chat, request),
-                                          self.cascade.deepseek_timeout_seconds)
-            text = body['choices'][0]['message']['content'].strip()
-            turn.event('llm_response', usage=self._redact(body.get('usage', {})))
+            async for piece in self._stream_chat(request):
+                if not parts:
+                    turn.event('llm_first_text')
+                parts.append(piece)
+                for sentence in splitter.feed(piece):
+                    await opening
+                    await tts.send(sentence)
+            for sentence in splitter.flush():
+                await opening
+                await tts.send(sentence)
+            text = ''.join(parts).strip()
+            turn.event('llm_response', chars=len(text))
+            if not text:
+                raise CascadeError('LLM returned empty text')
+            await opening
+            turn.data['assistant_text'] = text
+            turn.data['assistant_text_status'] = 'final'
+            turn.data['spoken_text'] = text
+            turn.save()
+            turn.event('text_complete')
+            await self._finish_tts(tts)
             return text
-        except Exception as exc:
-            raise CascadeError(f'DeepSeek request failed: {self._redact(exc)}') from exc
+        finally:
+            if not opening.done():
+                opening.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await opening
+            await tts.close()
+
+    async def _speak_text(self, text, turn, reply):
+        """Fixed text through TTS only (no LLM): intercepted replies and speak()."""
+        tts = _TtsStream(self, turn, reply)
+        try:
+            await asyncio.wait_for(tts.open(), self.settings.reply_timeout_seconds)
+            for piece in split_sentences(text):
+                await tts.send(piece)
+            await self._finish_tts(tts)
+        finally:
+            await tts.close()
 
     async def _tts_recv(self, ws):
         event = tts_decode(await ws.recv())
@@ -387,58 +651,6 @@ class CascadeClient:
                               payload=self._redact(event.payload) if isinstance(event.payload, dict) else len(event.payload))
             if event.event == expected:
                 return event
-
-    async def _synthesize(self, text, turn):
-        headers, connect_id = self._auth_headers(self.cascade.tts_resource_id)
-        ws = await connect(self.cascade.tts_endpoint, additional_headers=headers,
-                           open_timeout=10, close_timeout=2, ping_interval=20,
-                           max_size=8 * 1024 * 1024, max_queue=64, proxy=None)
-        self.journal.emit('tts_connected', connect_id=connect_id,
-                          log_id=ws.response.headers.get('X-Tt-Logid'))
-        session_id = str(uuid.uuid4())
-
-        async def run():
-            await ws.send(encode(1))
-            await self._expect(ws, 50)
-            await ws.send(encode(100, {
-                'user': {'uid': 'walkie-radio'},
-                'req_params': {'speaker': self.cascade.tts_speaker,
-                               'audio_params': {'format': 'pcm',
-                                                'sample_rate': self.cascade.tts_sample_rate},
-                               'speech_rate': self.cascade.tts_speech_rate}}, session_id))
-            await self._expect(ws, 150)
-            for piece in split_sentences(text):
-                await ws.send(encode(200, {
-                    'user': {'uid': 'walkie-radio'}, 'event': 200,
-                    'namespace': 'BidirectionalTTS', 'req_params': {'text': piece}}, session_id))
-            await ws.send(encode(102, {}, session_id))
-            turn.event('tts_requested', speaker=self.cascade.tts_speaker,
-                       pieces=len(split_sentences(text)))
-            while True:
-                event = await self._tts_recv(ws)
-                if event.event == 352:
-                    if not isinstance(event.payload, (bytes, bytearray)):
-                        raise CascadeError('Expected PCM bytes for TTSResponse')
-                    if len(self.reply.audio) + len(event.payload) > self.cascade.tts_sample_rate * 2 * 60:
-                        raise CascadeError('Reply exceeded 60-second buffer limit')
-                    if not self.reply.audio:
-                        turn.event('first_reply_audio')
-                    self.reply.audio.extend(event.payload)
-                    turn.audio('reply', bytes(event.payload))
-                elif event.event == 351:
-                    self.reply.sentence_ends.append(len(self.reply.audio))
-                elif event.event == 152:
-                    turn.event('reply_audio_complete')
-                    return
-                else:
-                    self.journal.emit('tts_event', event_id=event.event,
-                                      payload=self._redact(event.payload) if isinstance(event.payload, dict) else len(event.payload))
-
-        try:
-            await asyncio.wait_for(run(), self.settings.reply_timeout_seconds)
-        finally:
-            with contextlib.suppress(Exception):
-                await ws.close()
 
     async def close(self, reset=False):
         if self.collector:

@@ -20,6 +20,8 @@ class Reply:
         self.user_final = False
         self.asr_ended = self.chat_ended = self.tts_ended = False
         self.question_id = self.reply_id = None
+        self.ignored = False  # set when the wake-word gate rejects this turn
+        self.ignored_reason = 'no_wake_word'
 
     @property
     def complete(self):
@@ -81,6 +83,10 @@ class Reply:
         self.turn.data.update(question_id=self.question_id, reply_id=self.reply_id)
 
 
+# Events that belong to the model's reply (chat text 55x, TTS 35x); by then ASR is final.
+REPLY_EVENTS = (350, 351, 352, 359, 550, 559)
+
+
 class RealtimeClient:
     def __init__(self, settings, journal):
         self.settings, self.journal = settings, journal
@@ -90,6 +96,7 @@ class RealtimeClient:
         self.collector = None
         self.reply = None
         self.next_send = 0
+        self.gate = None  # optional wake-word hook: gate(text, turn) -> bool
 
     async def _receive(self):
         event = decode(await self.ws.recv())
@@ -134,7 +141,7 @@ class RealtimeClient:
                 'tts': {'speaker': self.settings.speaker, 'extra': {},
                         'audio_config': {'channel': 1, 'format': 'pcm_s16le', 'sample_rate': 24000}},
                 'dialog': {'bot_name': '小台',
-                           'system_role': '你是通过对讲机交流的中文语音助手。先直接回答问题，通常只说一到三句，尽量在十五秒内说完。不要使用Markdown、表格或长列表。听不清时简短请对方重说。',
+                           'system_role': '你是通过对讲机交流的中文语音助手。先直接回答问题，通常只说一到三句，尽量在十五秒内说完。不要使用Markdown、表格或长列表。听不清时简短请对方重说。' + self._wake_hint(),
                            'speaking_style': '使用清楚自然的普通话，语气友好，表达简洁。',
                            'extra': {'model': self.settings.model, 'input_mod': 'push_to_talk',
                                      'enable_loudness_norm': True, 'strict_audit': True}}}
@@ -150,6 +157,17 @@ class RealtimeClient:
             self.ws = None
             raise
 
+    def _wake_hint(self):
+        word = getattr(self.settings, 'wake_word', '')
+        if not word or not getattr(self.settings, 'wake_required', False):
+            return ''
+        return f'用户每句话开头的“{word}”只是唤醒词，不要复述或回应唤醒词本身，直接回答后面的内容。'
+
+    def _gate_rejects(self, reply):
+        if self.gate is None:
+            return False
+        return not self.gate(reply.turn.data.get('user_text', ''), reply.turn)
+
     async def begin(self, turn):
         if self.collector is not None:
             raise RuntimeError('Previous turn is still active')
@@ -161,11 +179,30 @@ class RealtimeClient:
         self.next_send = time.monotonic()
 
         async def collect():
+            gated = False
             while not self.reply.complete:
                 event = await self._receive()
                 if event.event in (52, 152):
                     raise CloudError('Cloud session ended during a turn')
+                # O2.0 replies on its own once ASR ends. Decide on the wake word at
+                # the final ASR result (or, at the latest, the first reply event),
+                # before any reply text/audio is kept.
+                if not gated and event.event in REPLY_EVENTS:
+                    gated = True
+                    if self._gate_rejects(self.reply):
+                        self.reply.ignored = True
+                        return self.reply
                 self.reply.accept(event)
+                if not gated and event.event == 459:
+                    if not (self.reply.user_final or self.reply.turn.data.get('user_text')):
+                        # Empty ASR: O2.0 will not produce a reply; do not wait out the timeout.
+                        self.reply.ignored = True
+                        self.reply.ignored_reason = 'empty_transcript'
+                        return self.reply
+                    gated = True
+                    if self._gate_rejects(self.reply):
+                        self.reply.ignored = True
+                        return self.reply
             return self.reply
 
         self.collector = asyncio.create_task(collect())
@@ -184,8 +221,19 @@ class RealtimeClient:
     async def finish_input(self):
         await self.ws.send(encode(400, {}, self.session_id))
         self.reply.turn.event('input_committed')
-        result = await asyncio.wait_for(self.collector, self.settings.reply_timeout_seconds)
+        try:
+            result = await asyncio.wait_for(self.collector, self.settings.reply_timeout_seconds)
+        except TimeoutError:
+            seconds = self.settings.reply_timeout_seconds
+            raise CloudError(f'等待回复超时（{seconds:g}秒）') from None
         self.collector = None
+        if result.ignored:
+            # No wake word or no transcript: end this cloud session so O2.0
+            # stops generating an automatic reply; dialog_id is kept.
+            reason = getattr(result, 'ignored_reason', 'no_wake_word')
+            result.turn.event('reply_suppressed', reason=reason)
+            await self.close()
+            return result
         if not result.audio:
             raise CloudError('Cloud returned no reply audio')
         if not result.user_final:
