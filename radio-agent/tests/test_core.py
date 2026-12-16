@@ -139,9 +139,29 @@ class ReplyTests(unittest.TestCase):
         reply = Reply(self.turn)
         reply.audio = bytearray(b'\0\0' * 24000 * 25)
         reply.sentence_ends = [48000 * 5, 48000 * 15, 48000 * 25]
-        data, truncated = prepare_transmission(reply, Settings())
+        settings = Settings()
+        data, truncated = prepare_transmission(reply, settings)
         self.assertTrue(truncated)
-        self.assertEqual(len(data), 96000 * 15)
+        lead = int(settings.tx_lead_in_seconds * 48000) * 2
+        self.assertEqual(len(data), 96000 * 15 + lead)
+        self.assertEqual(data[:lead], b'\0' * lead)
+
+    def test_radio_bandpass_attenuates_high_frequency_tone(self):
+        from radio_agent.audio import radio_bandpass
+        rate = 48000
+        t = np.arange(rate, dtype=np.float64) / rate
+        tone = 8000 * np.sin(2 * np.pi * 8000 * t)  # well above 3400 Hz radio band
+        filtered = radio_bandpass(tone, rate, highpass_hz=300, lowpass_hz=3400)
+        self.assertLess(np.sqrt(np.mean(filtered ** 2)), 0.05 * np.sqrt(np.mean(tone ** 2)))
+
+    def test_noise_gate_silences_quiet_tail(self):
+        from radio_agent.audio import noise_gate
+        rate = 48000
+        loud = np.full(rate // 5, 8000.0)
+        quiet = np.full(rate // 5, 20.0)
+        gated = noise_gate(np.concatenate([loud, quiet]), rate, threshold_dbfs=-40)
+        self.assertGreater(np.max(np.abs(gated[: rate // 5])), 1000)
+        self.assertLess(np.max(np.abs(gated[-rate // 10:])), 50)
 
     def test_secrets_never_written(self):
         self.journal.settings.api_key = 'secret-1234'
@@ -199,7 +219,8 @@ class CloudIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 tx = next(journal.path.glob('*/tx.wav'))
                 data, rate = read_wav(tx)
                 self.assertEqual(rate, 48000)
-                self.assertEqual(len(data), 9600)
+                lead = int(Settings().tx_lead_in_seconds * 48000) * 2
+                self.assertEqual(len(data), 9600 + lead)
                 self.assertEqual(received.count(400), 1)
                 self.assertIn(102, received)
 

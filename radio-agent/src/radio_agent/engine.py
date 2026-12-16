@@ -9,7 +9,8 @@ import numpy as np
 from aioc import device
 from aioc.config import inspect
 
-from .audio import Capture, Segmenter, UplinkResampler, read_wav, resample, write_wav
+from .audio import (Capture, Segmenter, UplinkResampler, noise_gate, radio_bandpass,
+                    read_wav, resample, write_wav)
 from .cloud import RealtimeClient
 from .wake import WakeGate
 
@@ -53,12 +54,21 @@ def prepare_transmission(reply, settings):
         endings = [end for end in reply.sentence_ends if 0 < end <= limit]
         cut = max(endings) if endings else limit
     data = resample(bytes(reply.audio[:cut]), 24000, 48000)
-    samples = np.frombuffer(data, dtype='<i2').astype(np.float64) * settings.tx_gain
+    samples = np.frombuffer(data, dtype='<i2').astype(np.float64)
+    # Narrowband radio path: drop rumble/hiss outside the speech band, then gate pauses.
+    samples = radio_bandpass(samples, 48000,
+                             getattr(settings, 'tx_highpass_hz', 300),
+                             getattr(settings, 'tx_lowpass_hz', 3400))
+    samples *= settings.tx_gain
+    samples = noise_gate(samples, 48000, getattr(settings, 'tx_noise_gate_dbfs', -42))
     # Short ramps suppress keying clicks and make any hard cutoff less abrupt.
     ramp = min(480, len(samples) // 2)
     if ramp:
         samples[:ramp] *= np.linspace(0, 1, ramp)
         samples[-ramp:] *= np.linspace(1, 0, ramp)
+    lead = int(getattr(settings, 'tx_lead_in_seconds', 0) * 48000)
+    if lead > 0:
+        samples = np.concatenate([np.zeros(lead, dtype=np.float64), samples])
     data = np.clip(np.rint(samples), -32768, 32767).astype('<i2').tobytes()
     return data, truncated
 

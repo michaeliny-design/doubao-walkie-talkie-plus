@@ -14,6 +14,13 @@ class Settings:
     model: str = '1.2.1.1'
     speaker: str = 'zh_male_yunzhou_jupiter_bigtts'
     tx_gain: float = 0.75
+    # Transmit shaping for narrowband radio: band-limit + gate pauses.
+    tx_highpass_hz: float = 300
+    tx_lowpass_hz: float = 3400
+    # Envelope gate threshold in dBFS; set <= -90 to disable.
+    tx_noise_gate_dbfs: float = -42
+    # Silence after PTT, before speech, so the far radio's squelch can open.
+    tx_lead_in_seconds: float = 0.4
     silence_seconds: float = 1
     vad_min_dbfs: float = -42
     max_input_seconds: float = 30
@@ -39,7 +46,9 @@ class Settings:
             value = env.get('VOLC_' + key.upper())
             if value:
                 args[key] = value
-        for key in ('tx_gain', 'silence_seconds', 'vad_min_dbfs', 'max_input_seconds',
+        for key in ('tx_gain', 'tx_highpass_hz', 'tx_lowpass_hz', 'tx_noise_gate_dbfs',
+                    'tx_lead_in_seconds',
+                    'silence_seconds', 'vad_min_dbfs', 'max_input_seconds',
                     'max_reply_seconds', 'reply_timeout_seconds', 'idle_reset_seconds', 'guard_seconds',
                     'follow_up_seconds'):
             value = env.get('RADIO_' + key.upper())
@@ -63,11 +72,15 @@ class Settings:
         limits = dict(tx_gain=(0.01, 1), silence_seconds=(0.5, 3), vad_min_dbfs=(-80, -10),
                       max_input_seconds=(2, 60), max_reply_seconds=(1, 55),
                       reply_timeout_seconds=(5, 120), idle_reset_seconds=(10, 600), guard_seconds=(0.1, 3),
-                      follow_up_seconds=(0, 120))
+                      follow_up_seconds=(0, 120),
+                      tx_highpass_hz=(0, 1000), tx_lowpass_hz=(1000, 12000),
+                      tx_noise_gate_dbfs=(-120, -10), tx_lead_in_seconds=(0, 1.5))
         for name, (low, high) in limits.items():
             value = getattr(self, name)
             if not math.isfinite(value) or not low <= value <= high:
                 raise ValueError(f'{name} must be between {low} and {high}')
+        if self.tx_lowpass_hz and self.tx_highpass_hz and self.tx_lowpass_hz <= self.tx_highpass_hz:
+            raise ValueError('tx_lowpass_hz must be greater than tx_highpass_hz')
         from .wake import wake_key
         if not wake_key(self.wake_word):
             raise ValueError('wake_word must contain letters or characters')

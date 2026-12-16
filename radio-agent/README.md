@@ -80,6 +80,7 @@ radio-agent run
 | `RADIO_MAX_REPLY_SECONDS` | 20 | 每次回复音频上限 |
 | `RADIO_REPLY_TIMEOUT_SECONDS` | 45 | 提交输入后等待完整回复的上限 |
 | `RADIO_IDLE_RESET_SECONDS` | 300 | 空闲后清空会话 |
+| `RADIO_TX_LEAD_IN_SECONDS` | 0.4 | 按键后、讲话前的静音，给对端静噪打开 |
 | `RADIO_GUARD_SECONDS` | 0.4 | 发射结束后保护间隔 |
 
 - 输入超过上限：保存已接收部分并记录失败，不发射截断问题的回复；等待频道安静再接收下一轮。
