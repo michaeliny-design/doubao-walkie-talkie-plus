@@ -141,7 +141,7 @@ class RealtimeClient:
                 'tts': {'speaker': self.settings.speaker, 'extra': {},
                         'audio_config': {'channel': 1, 'format': 'pcm_s16le', 'sample_rate': 24000}},
                 'dialog': {'bot_name': '小台',
-                           'system_role': '你是通过对讲机交流的中文语音助手。先直接回答问题，通常只说一到三句，尽量在十五秒内说完。不要使用Markdown、表格或长列表。听不清时简短请对方重说。' + self._wake_hint(),
+                           'system_role': (self.settings.system_role or '你是通过对讲机交流的中文语音助手。先直接回答问题，通常只说一到三句，尽量在十五秒内说完。不要使用Markdown、表格或长列表。听不清时简短请对方重说。') + self._wake_hint(),
                            'speaking_style': '使用清楚自然的普通话，语气友好，表达简洁。',
                            'extra': {'model': self.settings.model, 'input_mod': 'push_to_talk',
                                      'enable_loudness_norm': True, 'strict_audit': True}}}

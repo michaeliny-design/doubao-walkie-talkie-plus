@@ -13,6 +13,7 @@ class Settings:
     access_key: str = field(default='', repr=False)
     model: str = '1.2.1.1'
     speaker: str = 'zh_male_yunzhou_jupiter_bigtts'
+    system_role: str = ''
     tx_gain: float = 0.75
     # Transmit shaping for narrowband radio: band-limit + gate pauses.
     tx_highpass_hz: float = 300
@@ -54,6 +55,9 @@ class Settings:
             value = env.get('RADIO_' + key.upper())
             if value:
                 args[key] = float(value)
+        value = env.get('RADIO_SYSTEM_ROLE')
+        if value and value.strip():
+            args['system_role'] = value.strip()
         value = env.get('RADIO_WAKE_WORD')
         if value and value.strip():
             args['wake_word'] = value.strip()

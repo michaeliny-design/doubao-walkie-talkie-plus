@@ -86,6 +86,9 @@ def main():
     replay = commands.add_parser('replay', help='Send WAV to cloud; save text and audio; no PTT by default')
     replay.add_argument('path', type=Path)
     replay.add_argument('--transmit', action='store_true', help='Also transmit the generated reply over AIOC')
+    web = commands.add_parser('web', help='Start the lightweight web dashboard for viewing logs and controlling radio-agent')
+    web.add_argument('--host', default='0.0.0.0')
+    web.add_argument('--port', type=int, default=8765)
     args = parser.parse_args()
     journal = None
     settings = None
@@ -102,6 +105,9 @@ def main():
             result['env_file'] = str(args.env_file)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        if args.command == 'web':
+            from .web import serve_dashboard
+            return serve_dashboard(args.env_file, settings.log_dir, host=args.host, port=args.port)
         if args.command != 'listen':
             settings.require_credentials()
         # One application process per user, regardless of chosen log directory.

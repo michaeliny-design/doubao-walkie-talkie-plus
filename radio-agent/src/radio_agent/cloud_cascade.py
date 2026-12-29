@@ -610,7 +610,8 @@ class CascadeClient:
 
     async def _answer_streamed(self, question, turn, reply):
         """LLM -> TTS pipeline: each finished sentence goes to TTS while DeepSeek keeps writing."""
-        system = build_system_role(self.cascade.system_role)
+        base_role = self.settings.system_role or self.cascade.system_role
+        system = build_system_role(base_role)
         messages = ([{'role': 'system', 'content': system}]
                     + list(self.history) + [{'role': 'user', 'content': question}])
         request = self._chat_request(messages)
